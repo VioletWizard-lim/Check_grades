@@ -7,6 +7,9 @@
 
 
 // ================= CONSTANTS & CONFIG =================
+// 서버 코드 버전 — 이 파일을 바꿀 때마다 올리고, docs/config.js 의 SERVER_VERSION 과 맞춘다
+// 배포 확인: 웹 앱 주소 뒤에 ?ping=1 을 붙여 열면 이 값이 보임
+const SERVER_VERSION = 'v3.2';
 const SHEETS = { STUDENTS:'학생정보', GRADES:'성적정보', SIGNATURES:'서명기록' };
 const K = {
   ADMIN_MASTER_SSID_KEY:   'ADMIN_MASTER_SPREADSHEET_ID',
@@ -47,7 +50,7 @@ function _json_(obj){
 
 function doGet(e){
   // ping (keepAlive / 화면 예열용)
-  return _json_({ success:true, ok:true });
+  return _json_({ success:true, ok:true, version:SERVER_VERSION });
 }
 
 /**

@@ -32,6 +32,9 @@ GitHub Pages (docs/)  ──fetch(POST)──▶  Apps Script 웹 앱 (doPost)  
    - "새 배포"가 아니라 "기존 배포 편집"으로 해야 URL 이 바뀌지 않습니다.
 5. URL 이 바뀌었다면 `docs/config.js` 의 `API_URL` 을 새 주소(`…/exec`)로 수정합니다.
 
+배포 확인: 웹 앱 주소 뒤에 `?ping=1` 을 붙여 열면 `"version":"v3.2"` 처럼 배포된 서버 코드 버전이 보입니다.
+화면 하단에 빨간색 **서버 업데이트 필요**가 보이면 Apps Script 를 아직 새 버전으로 재배포하지 않은 것입니다.
+
 스크립트 속성(`ADMIN_MASTER_SPREADSHEET_ID`, `TEACHER_MASTER_SPREADSHEET_ID` 등)과 시트 구조는 그대로 사용합니다.
 
 ### 2. GitHub Pages 켜기
