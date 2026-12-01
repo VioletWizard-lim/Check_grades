@@ -208,6 +208,18 @@ function checkSetup(){
   const admins = _getAdminUsersCached_(), teachers = _getTeachersCached_();
   Logger.log('관리자 ' + admins.length + '명: ' + admins.map(a => a.id).join(', '));
   Logger.log('교사 ' + teachers.length + '명: ' + teachers.map(t => t.id).join(', '));
+  // 각 교사 성적 시트의 제목 줄 점검
+  const labels = { id:'ID', sub:'과목명', p1s:'수행1 조건 1', p1t:'수행1 합계(총점)', p2s:'수행2 조건 1', p2t:'수행2 합계(총점)', p3s:'수행3 조건 1', p3t:'수행3 합계(총점)', total:'총점', grade:'성취도' };
+  for(const t of teachers){
+    if(!t.ssid) continue;
+    try{
+      const sh = openSSOrThrow(t.ssid).getSheetByName(SHEETS.GRADES);
+      if(!sh){ Logger.log('❌ [' + t.id + '] "' + SHEETS.GRADES + '" 탭이 없습니다.'); continue; }
+      const idx = _gradeHeaderIndex_(sh.getRange(1,1,1,sh.getLastColumn()).getValues()[0]);
+      const missing = Object.keys(labels).filter(k => idx[k] < 0).map(k => labels[k]);
+      Logger.log((missing.length ? '⚠️ ' : '✅ ') + '[' + t.id + '] 성적정보 제목' + (missing.length ? ' — 못 찾음: ' + missing.join(', ') : ' 정상'));
+    }catch(e){ Logger.log('❌ [' + t.id + '] 성적 시트를 열 수 없습니다: ' + e.message); }
+  }
   const stu = p.getKeys().filter(k => k.startsWith(STU_KEY_PREFIX)).length;
   Logger.log('학생 인덱스 ' + stu + '명' + (stu ? '' : ' → rebuildStudentIndex 를 실행하세요.'));
 }
@@ -313,6 +325,30 @@ function saveMyConfig(teacherId, pw, newCfg){
 }
 
 // ================= CORE: SEARCH GRADES =================
+// 성적정보 제목 줄에서 각 칸의 위치 찾기 (띄어쓰기·줄바꿈 무시, 비슷한 이름 허용)
+// 예) '수행1 합계' / '수행1 총점' / '수행1합계' / '수행1 계' 모두 같은 칸으로 인식
+function _gradeHeaderIndex_(headerRow){
+  const norm = v => String(v == null ? '' : v).replace(/\s+/g, '');
+  const H = headerRow.map(norm);
+  const find = (...names) => { for(const n of names){ const i = H.indexOf(norm(n)); if(i>=0) return i; } return -1; };
+  const perf = n => ({
+    s: find(`수행${n} 조건 1`, `수행${n} 조건1`),
+    t: find(`수행${n} 합계`, `수행${n} 총점`, `수행${n} 계`, `수행${n} 소계`),
+    r: find(`수행${n} 비고`),
+  });
+  const p1 = perf(1), p2 = perf(2), p3 = perf(3);
+  return {
+    id: find('ID'), sub: find('과목명', '과목'),
+    school: find('학교'), name: find('학생이름', '이름'), sem: find('학기'),
+    mSel: find('중간선택'), mEss: find('중간서답'), mTot: find('중간합계', '중간총점', '중간계'),
+    fSel: find('기말선택'), fEss: find('기말서답'), fTot: find('기말합계', '기말총점', '기말계'),
+    p1s: p1.s, p1t: p1.t, p1r: p1.r,
+    p2s: p2.s, p2t: p2.t, p2r: p2.r,
+    p3s: p3.s, p3t: p3.t, p3r: p3.r,
+    total: find('총점', '합계'), grade: find('성취도'),
+  };
+}
+
 function _readGradeRows_(ss, studentId, subject, config){
   const sh = ss.getSheetByName(SHEETS.GRADES);
   if(!sh) return [];
@@ -320,17 +356,8 @@ function _readGradeRows_(ss, studentId, subject, config){
   const lastCol = sh.getLastColumn();
   if(lastRow<=1) return [];
 
-  const H = sh.getRange(1,1,1,lastCol).getValues()[0].map(_s);
-  const idx = {
-    id: H.indexOf('ID'), sub: H.indexOf('과목명'),
-    school: H.indexOf('학교'), name: H.indexOf('학생이름'), sem: H.indexOf('학기'),
-    mSel: H.indexOf('중간선택'), mEss: H.indexOf('중간서답'), mTot: H.indexOf('중간합계'),
-    fSel: H.indexOf('기말선택'), fEss: H.indexOf('기말서답'), fTot: H.indexOf('기말합계'),
-    p1s: H.indexOf('수행1 조건 1'), p1t: H.indexOf('수행1 합계'), p1r: H.indexOf('수행1 비고'),
-    p2s: H.indexOf('수행2 조건 1'), p2t: H.indexOf('수행2 합계'), p2r: H.indexOf('수행2 비고'),
-    p3s: H.indexOf('수행3 조건 1'), p3t: H.indexOf('수행3 합계'), p3r: H.indexOf('수행3 비고'),
-    total: H.indexOf('총점'), grade: H.indexOf('성취도')
-  };
+  const H = sh.getRange(1,1,1,lastCol).getValues()[0];
+  const idx = _gradeHeaderIndex_(H);
   if(idx.id<0 || idx.sub<0) return [];
 
   const data = sh.getRange(2,1,lastRow-1,lastCol).getValues();
@@ -341,7 +368,10 @@ function _readGradeRows_(ss, studentId, subject, config){
     const parseP = (start, cnt, tot, rem) => {
       if(start<0) return null;
       const conds=[]; for(let i=0;i<cnt;i++) conds.push(row[start+i]);
-      return { conds, total: tot>=0?row[tot]:0, remark: rem>=0?_s(row[rem]):'' };
+      // 합계 칸이 없거나 비어 있으면 조건 점수를 더해서 표시
+      const t = tot>=0 ? row[tot] : '';
+      const total = (t === '' || t == null) ? conds.reduce((a,v)=>a+_n(v),0) : t;
+      return { conds, total, remark: rem>=0?_s(row[rem]):'' };
     };
 
     results.push({
