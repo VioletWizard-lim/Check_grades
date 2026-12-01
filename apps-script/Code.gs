@@ -176,7 +176,7 @@ function rebuildStudentIndex(){
 
   // 캐시 비우기
   const cache = CacheService.getScriptCache();
-  const keys = Object.keys(newProps).concat(stale, [K2.STU_INDEX_V2]);
+  const keys = Object.keys(newProps).concat(stale, [K2.STU_INDEX_V2, 'ADMIN_USERS_V1', 'TEACHERS_V1']);
   for(let i=0;i<keys.length;i+=100) cache.removeAll(keys.slice(i, i+100));
 
   Logger.log(`인덱스 완료: 학생 ${Object.keys(all).length}명 / 삭제 ${stale.length}건 / ${((Date.now()-t0)/1000).toFixed(1)}초`);
@@ -495,4 +495,16 @@ function setupTriggersAndPrime() {
   for(const t of all) if(t.getHandlerFunction() === 'keepAlive') ScriptApp.deleteTrigger(t);
 
   ScriptApp.newTrigger('keepAlive').timeBased().everyMinutes(5).create();
+}
+
+// [선택] 시트 변경 자동 반영 — 에디터에서 한 번 실행하면 10분마다 rebuildStudentIndex 가 자동 실행됨
+// (학생 ID·비밀번호·이름·과목, 관리자·교사 계정 변경이 최대 10분 안에 반영)
+function setupAutoRebuild() {
+  for(const t of ScriptApp.getProjectTriggers()) if(t.getHandlerFunction() === 'rebuildStudentIndex') ScriptApp.deleteTrigger(t);
+  ScriptApp.newTrigger('rebuildStudentIndex').timeBased().everyMinutes(10).create();
+  rebuildStudentIndex();
+}
+// 자동 반영 끄기
+function removeAutoRebuild() {
+  for(const t of ScriptApp.getProjectTriggers()) if(t.getHandlerFunction() === 'rebuildStudentIndex') ScriptApp.deleteTrigger(t);
 }
