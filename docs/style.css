@@ -1,0 +1,16 @@
+body { font-family: 'Segoe UI', sans-serif; background:#f8f9fa; line-height:1.6; }
+.header-container { background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); margin-bottom:2rem; box-shadow:0 4px 6px rgba(0,0,0,.1); }
+.card { border:none; border-radius:15px; transition:.2s; }
+.card:hover { transform:translateY(-2px); box-shadow:0 8px 15px rgba(0,0,0,.1); }
+.btn { border-radius:8px; font-weight:500; }
+.btn-primary { background: linear-gradient(135deg,#667eea,#764ba2); border:none; }
+.skeleton::after { content:""; position:absolute; inset:0; background: linear-gradient(90deg,#f1f3f5 25%, #eef2ff 37%, #f1f3f5 63%); animation: shine 1.2s infinite; transform: translateX(-100%); }
+@keyframes shine { to{ transform: translateX(100%);} }
+.ready .skeleton::after { display:none; }
+#sigCanvas { background: #e6eefc; border-radius: 10px; cursor: crosshair; }
+.table-sm th, .table-sm td { padding: 0.4rem; vertical-align: middle; }
+
+/* 푸터 디자인 커스텀 */
+.footer-icon { color: #6f42c1; font-size: 1.2rem; margin-right: 5px; }
+.footer-title { color: #5a75db; font-weight: 700; font-size: 1.2rem; }
+.footer-text { color: #6c757d; font-size: 0.9rem; margin-top: 5px; }

@@ -1,0 +1,467 @@
+/**
+ * 성적확인시스템 v2.2 (지필평가 통합 + 다중 시트 + 사전 인덱스) — API 서버 버전
+ * - 화면(HTML)은 GitHub Pages(docs/)에서 제공하고, 이 스크립트는 JSON API 만 담당합니다.
+ * - 한 학생이 여러 스프레드시트에 있어도 모든 과목이 보임
+ * - 학생/비밀번호/과목을 바꾼 뒤에는 에디터에서 rebuildStudentIndex 를 한 번 실행
+ */
+
+
+// ================= CONSTANTS & CONFIG =================
+const SHEETS = { STUDENTS:'학생정보', GRADES:'성적정보', SIGNATURES:'서명기록' };
+const K = {
+  ADMIN_MASTER_SSID_KEY:   'ADMIN_MASTER_SPREADSHEET_ID',
+  TEACHER_MASTER_SSID_KEY: 'TEACHER_MASTER_SPREADSHEET_ID',
+  CFG_PREFIX:  'CFG_',
+};
+const K2 = {
+  STU_INDEX_V2: 'STU_INDEX_V2',   // (구버전, 인덱스 재생성 시 자동 삭제)
+  PW_SALT_KEY:  'PW_SALT',
+  SUBJECT_INDEX: 'SUBJECT_INDEX_V1',
+  ROW_INDEX: 'ROW_INDEX_V1'
+};
+
+// 학생별 인덱스 키: STU_V3_<학생ID> → { homes:[{ssid, pw, name, school, subjects:[]}] }
+const STU_KEY_PREFIX = 'STU_V3_';
+
+// [설정 기본값] 수행평가 개수(4), 지필평가 사용여부(true)
+const DEFAULT_CFG = { p1:4, p2:4, p3:4, useMid:true, useFinal:true, useP3:true };
+
+// ================= UTILS =================
+const _prop = () => PropertiesService.getScriptProperties();
+const _s = v => String(v == null ? '' : v).trim();
+const _n = v => { const n=Number(v); return Number.isFinite(n)?n:0; };
+
+// ================= WEB API =================
+// GitHub Pages 화면에서 호출할 수 있는 함수 목록 (이 외의 함수는 외부에서 호출 불가)
+const API = {
+  fastAuthAndSubjects:   fastAuthAndSubjects,
+  searchGrades:          searchGrades,
+  submitCanvasSignature: submitCanvasSignature,
+  saveMyConfig:          saveMyConfig,
+  updateTeacherSsid:     updateTeacherSsid,
+};
+
+function _json_(obj){
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}
+
+function doGet(e){
+  // ping (keepAlive / 화면 예열용)
+  return _json_({ success:true, ok:true });
+}
+
+/**
+ * 요청 형식(JSON 문자열, Content-Type: text/plain): { "fn": "searchGrades", "args": [id, pw, subject] }
+ * 응답: 각 함수의 반환값을 그대로 JSON 으로 반환
+ */
+function doPost(e){
+  try{
+    const body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+    const fn = _s(body.fn);
+    const args = Array.isArray(body.args) ? body.args : [];
+    if(!Object.prototype.hasOwnProperty.call(API, fn)) return _json_({ success:false, message:'알 수 없는 요청입니다.' });
+    return _json_(API[fn].apply(null, args));
+  }catch(err){
+    return _json_({ success:false, message:'서버 오류: ' + (err && err.message ? err.message : err) });
+  }
+}
+
+// ================= SPREADSHEET HELPERS =================
+function openSSOrThrow(ssid){
+  return SpreadsheetApp.openById(_s(ssid));
+}
+function getAdminMasterSsidOrThrow(){
+  const id = _s(_prop().getProperty(K.ADMIN_MASTER_SSID_KEY));
+  if(!id) throw new Error('관리자 마스터 시트 ID 미설정');
+  return id;
+}
+function getTeacherMasterSsidOrThrow(){
+  const id = _s(_prop().getProperty(K.TEACHER_MASTER_SSID_KEY));
+  if(!id) throw new Error('교사 마스터 시트 ID 미설정');
+  return id;
+}
+// Teachers 시트에 등록된 모든 스프레드시트 ID (중복 제거)
+function _allSsids_(){
+  const th = openSSOrThrow(getTeacherMasterSsidOrThrow()).getSheetByName('Teachers');
+  const tv = th.getDataRange().getValues();
+  const iSSID = tv[0].map(_s).indexOf('SpreadsheetID');
+  const set = new Set();
+  for(let i=1;i<tv.length;i++){ const s=_s(tv[i][iSSID]); if(s) set.add(s); }
+  return [...set];
+}
+
+// ================= SECURITY & AUTH =================
+let _SALT_MEMO_ = null;
+function _getSalt_(){
+  if(_SALT_MEMO_) return _SALT_MEMO_;
+  const p = _prop();
+  let s = p.getProperty(K2.PW_SALT_KEY);
+  if(!s){ s = Utilities.getUuid().replace(/-/g,'').slice(0,16); p.setProperty(K2.PW_SALT_KEY, s); }
+  return (_SALT_MEMO_ = s);
+}
+function _hashPw_(pw){
+  return Utilities.base64Encode(Utilities.computeHmacSha256Signature(_s(pw), _getSalt_()));
+}
+
+// ================= STUDENT INDEX =================
+function _loadStuEntry_(studentId){
+  const key = STU_KEY_PREFIX + studentId;
+  const cache = CacheService.getScriptCache();
+  const hit = cache.get(key);
+  if(hit){ try{ return JSON.parse(hit); }catch(_){ } }
+  const raw = _prop().getProperty(key);
+  if(!raw) return null;
+  try{ const obj = JSON.parse(raw); cache.put(key, raw, 600); return obj; }catch(_){ return null; }
+}
+function _saveStuEntry_(studentId, entry){
+  const key = STU_KEY_PREFIX + studentId;
+  const raw = JSON.stringify(entry);
+  _prop().setProperty(key, raw);
+  CacheService.getScriptCache().put(key, raw, 600);
+}
+
+// 스프레드시트 하나를 읽어 학생별 { ssid, pw(해시), name, school, subjects[] } 수집
+// onlyId 를 주면 그 학생만 수집
+function _collectFromSheet_(ssid, onlyId){
+  const out = {};
+  const ss = openSSOrThrow(ssid);
+  const st = ss.getSheetByName(SHEETS.STUDENTS);
+  if(!st) return out;
+  const sv = st.getDataRange().getValues();
+  for(let r=1;r<sv.length;r++){
+    const [SID, SPW, SNAME, SSCHOOL] = sv[r].map(_s);
+    if(!SID || (onlyId && SID!==onlyId)) continue;
+    out[SID] = { ssid, pw:_hashPw_(SPW), name:SNAME, school:SSCHOOL, subjects:[] };
+  }
+  if(!Object.keys(out).length) return out;
+
+  const gs = ss.getSheetByName(SHEETS.GRADES);
+  if(gs && gs.getLastRow()>1){
+    const v = gs.getDataRange().getValues();
+    const H = v[0].map(_s);
+    const iID=H.indexOf('ID'), iSub=H.indexOf('과목명');
+    if(iID>=0 && iSub>=0){
+      for(let i=1;i<v.length;i++){
+        const id=_s(v[i][iID]), sub=_s(v[i][iSub]);
+        if(out[id] && sub && !out[id].subjects.includes(sub)) out[id].subjects.push(sub);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * [관리용] 에디터에서 직접 실행
+ * 학생·비밀번호·과목을 추가/수정한 뒤, 또는 Teachers 시트에 스프레드시트를 추가한 뒤 한 번 실행하세요.
+ */
+function rebuildStudentIndex(){
+  const t0 = Date.now();
+  const all = {};
+  for(const ssid of _allSsids_()){
+    try{
+      const part = _collectFromSheet_(ssid);
+      for(const id in part) (all[id] = all[id] || { homes:[] }).homes.push(part[id]);
+    }catch(e){ Logger.log('시트 읽기 실패: ' + ssid + ' / ' + e.message); }
+  }
+
+  const props = _prop();
+  const newProps = {};
+  for(const id in all) newProps[STU_KEY_PREFIX + id] = JSON.stringify(all[id]);
+  props.setProperties(newProps, false);
+
+  // 더 이상 없는 학생 정리
+  const stale = props.getKeys().filter(k => k.startsWith(STU_KEY_PREFIX) && !(k in newProps));
+  stale.forEach(k => props.deleteProperty(k));
+  props.deleteProperty(K2.STU_INDEX_V2); // 구버전 인덱스 삭제
+
+  // 캐시 비우기
+  const cache = CacheService.getScriptCache();
+  const keys = Object.keys(newProps).concat(stale, [K2.STU_INDEX_V2]);
+  for(let i=0;i<keys.length;i+=100) cache.removeAll(keys.slice(i, i+100));
+
+  Logger.log(`인덱스 완료: 학생 ${Object.keys(all).length}명 / 삭제 ${stale.length}건 / ${((Date.now()-t0)/1000).toFixed(1)}초`);
+}
+
+// 학생이 연결된 시트 목록 반환
+function openStudentHomesOrThrow(studentId, pw){
+  const hash = _hashPw_(pw);
+  let ent = _loadStuEntry_(studentId);
+
+  // 폴백: 인덱스에 아예 없는 학생만 시트를 직접 스캔 (인덱스 재생성을 깜빡한 경우 대비)
+  if(!ent){
+    const found = [];
+    for(const ssid of _allSsids_()){
+      try{ const part = _collectFromSheet_(ssid, studentId); if(part[studentId]) found.push(part[studentId]); }catch(_){}
+    }
+    if(found.length){
+      ent = { homes: found };
+      try{ _saveStuEntry_(studentId, ent); }catch(_){}
+    }
+  }
+
+  const homes = (ent && Array.isArray(ent.homes)) ? ent.homes.filter(h => h.pw === hash) : [];
+  if(!homes.length) throw new Error('ID 또는 비밀번호가 올바르지 않습니다.');
+  const h0 = homes[0];
+  return { student:{ id:studentId, name:h0.name, school:h0.school, ssid:h0.ssid }, homes };
+}
+
+// ================= AUTH LOGIC (FAST) =================
+function _getAdminUsersCached_(){
+  const key='ADMIN_USERS_V1'; const c=CacheService.getScriptCache();
+  const hit=c.get(key); if(hit) try{return JSON.parse(hit)}catch(_){}
+  const out=[];
+  try{
+    const ad=openSSOrThrow(getAdminMasterSsidOrThrow()).getSheetByName('AdminUsers');
+    if(ad){ const v=ad.getDataRange().getValues(); for(let i=1;i<v.length;i++) if(v[i][0]) out.push({id:_s(v[i][0]), pw:_s(v[i][1]), name:_s(v[i][2])}); }
+  }catch(_){}
+  c.put(key, JSON.stringify(out), 300); return out;
+}
+function _getTeachersCached_(){
+  const key='TEACHERS_V1'; const c=CacheService.getScriptCache();
+  const hit=c.get(key); if(hit) try{return JSON.parse(hit)}catch(_){}
+  const out=[];
+  try{
+    const th=openSSOrThrow(getTeacherMasterSsidOrThrow()).getSheetByName('Teachers');
+    if(th){
+      const v=th.getDataRange().getValues();
+      for(let i=1;i<v.length;i++) if(v[i][0]) out.push({id:_s(v[i][0]), pw:_s(v[i][1]), name:_s(v[i][2]), school:_s(v[i][3]), ssid:_s(v[i][4])});
+    }
+  }catch(_){}
+  c.put(key, JSON.stringify(out), 300); return out;
+}
+
+// ================= CONFIG MANAGEMENT =================
+function _cfgKey(ssid){ return K.CFG_PREFIX + _s(ssid); }
+function getConfigForSsid(ssid){
+  try{
+    const raw = _prop().getProperty(_cfgKey(ssid));
+    if(!raw) return { success:true, config:{...DEFAULT_CFG} };
+    const parsed = JSON.parse(raw);
+    return { success:true, config: { ...DEFAULT_CFG, ...parsed } };
+  }catch(e){
+    return { success:false, message:e.message };
+  }
+}
+function saveMyConfig(teacherId, pw, newCfg){
+  try{
+    teacherId = _s(teacherId); pw = _s(pw); newCfg = newCfg || {};
+    const teachers = _getTeachersCached_();
+    const t = teachers.find(x => x.id === teacherId && x.pw === pw);
+    const admins = _getAdminUsersCached_();
+    const a = admins.find(x => x.id === teacherId && x.pw === pw);
+
+    if(!t && !a) return { success:false, message:'권한이 없습니다.' };
+    if(!t) return { success:false, message:'관리자는 설정을 변경할 수 없습니다.' };
+
+    const ssid = t.ssid;
+    if(!ssid) return { success:false, message:'연결된 스프레드시트가 없습니다. SSID를 먼저 설정해주세요.' };
+
+    const safeCfg = {
+      p1: Math.max(1, Math.min(10, Number(newCfg.p1)||4)),
+      p2: Math.max(1, Math.min(10, Number(newCfg.p2)||4)),
+      p3: Math.max(1, Math.min(10, Number(newCfg.p3)||4)),
+      useMid: !!newCfg.useMid,
+      useFinal: !!newCfg.useFinal,
+      useP3: newCfg.useP3 === false ? false : true
+    };
+    _prop().setProperty(_cfgKey(ssid), JSON.stringify(safeCfg));
+    CacheService.getScriptCache().remove(_cfgKey(ssid));
+    return { success:true, config:safeCfg };
+  }catch(e){
+    return { success:false, message:e.message };
+  }
+}
+
+// ================= CORE: SEARCH GRADES =================
+function _readGradeRows_(ss, studentId, subject, config){
+  const sh = ss.getSheetByName(SHEETS.GRADES);
+  if(!sh) return [];
+  const lastRow = sh.getLastRow();
+  const lastCol = sh.getLastColumn();
+  if(lastRow<=1) return [];
+
+  const H = sh.getRange(1,1,1,lastCol).getValues()[0].map(_s);
+  const idx = {
+    id: H.indexOf('ID'), sub: H.indexOf('과목명'),
+    school: H.indexOf('학교'), name: H.indexOf('학생이름'), sem: H.indexOf('학기'),
+    mSel: H.indexOf('중간선택'), mEss: H.indexOf('중간서답'), mTot: H.indexOf('중간합계'),
+    fSel: H.indexOf('기말선택'), fEss: H.indexOf('기말서답'), fTot: H.indexOf('기말합계'),
+    p1s: H.indexOf('수행1 조건 1'), p1t: H.indexOf('수행1 합계'), p1r: H.indexOf('수행1 비고'),
+    p2s: H.indexOf('수행2 조건 1'), p2t: H.indexOf('수행2 합계'), p2r: H.indexOf('수행2 비고'),
+    p3s: H.indexOf('수행3 조건 1'), p3t: H.indexOf('수행3 합계'), p3r: H.indexOf('수행3 비고'),
+    total: H.indexOf('총점'), grade: H.indexOf('성취도')
+  };
+  if(idx.id<0 || idx.sub<0) return [];
+
+  const data = sh.getRange(2,1,lastRow-1,lastCol).getValues();
+  const results = [];
+  for(const row of data){
+    if(_s(row[idx.id]) !== studentId || _s(row[idx.sub]) !== subject) continue;
+
+    const parseP = (start, cnt, tot, rem) => {
+      if(start<0) return null;
+      const conds=[]; for(let i=0;i<cnt;i++) conds.push(row[start+i]);
+      return { conds, total: tot>=0?row[tot]:0, remark: rem>=0?_s(row[rem]):'' };
+    };
+
+    results.push({
+      school: idx.school>=0 ? _s(row[idx.school]) : '',
+      name: idx.name>=0 ? _s(row[idx.name]) : '',
+      subject: subject,
+      sem: idx.sem>=0 ? _s(row[idx.sem]) : '1학기',
+      mid: { sel: idx.mSel>=0?row[idx.mSel]:'', ess: idx.mEss>=0?row[idx.mEss]:'', tot: idx.mTot>=0?row[idx.mTot]:'' },
+      final: { sel: idx.fSel>=0?row[idx.fSel]:'', ess: idx.fEss>=0?row[idx.fEss]:'', tot: idx.fTot>=0?row[idx.fTot]:'' },
+      p1: parseP(idx.p1s, config.p1, idx.p1t, idx.p1r),
+      p2: parseP(idx.p2s, config.p2, idx.p2t, idx.p2r),
+      p3: parseP(idx.p3s, config.p3, idx.p3t, idx.p3r),
+      total: idx.total>=0 ? row[idx.total] : '',
+      finalgrade: idx.grade>=0 ? _s(row[idx.grade]) : ''
+    });
+  }
+  return results;
+}
+
+function searchGrades(studentId, pw, subject){
+  try{
+    const SID = _s(studentId), PW = _s(pw), SUB = _s(subject);
+    const { homes } = openStudentHomesOrThrow(SID, PW);
+
+    // 이 과목이 들어 있는 시트만 연다
+    const targets = homes.filter(h => (h.subjects||[]).includes(SUB));
+    const results = [];
+    let firstCfg = null;
+    for(const h of targets){
+      try{
+        const config = getConfigForSsid(h.ssid).config || {...DEFAULT_CFG};
+        const rows = _readGradeRows_(openSSOrThrow(h.ssid), SID, SUB, config);
+        rows.forEach(r => { r.cfg = config; results.push(r); });
+        if(rows.length && !firstCfg) firstCfg = config;
+      }catch(_){}
+    }
+    // 날짜 등 JSON 직렬화 불가 값을 안전하게 변환
+    return JSON.parse(JSON.stringify({ success:true, results, config: firstCfg || {...DEFAULT_CFG} }));
+  }catch(e){
+    return { success:false, message:'조회 실패: '+e.message };
+  }
+}
+
+// ================= INITIAL LOAD =================
+function fastAuthAndSubjects(id, pw){
+  const ID=_s(id), PW=_s(pw);
+
+  // 1. ADMIN check
+  const admins=_getAdminUsersCached_();
+  const ad=admins.find(a=>a.id===ID && a.pw===PW);
+  if(ad) return { success:true, role:'ADMIN', admin:{id:ad.id, name:ad.name}, subjects:[], config:{...DEFAULT_CFG} };
+
+  // 2. TEACHER check (비밀번호는 응답에 포함하지 않음)
+  const teachers=_getTeachersCached_();
+  const te=teachers.find(t=>t.id===ID && t.pw===PW);
+  if(te){
+    const cfgRes = te.ssid ? getConfigForSsid(te.ssid) : {config:{...DEFAULT_CFG}};
+    const { pw:_omit, ...teacher } = te;
+    return { success:true, role:'TEACHER', teacher, subjects:[], config:cfgRes.config };
+  }
+
+  // 3. STUDENT check — 인덱스만으로 과목 목록 생성 (시트를 열지 않음)
+  try{
+    const { student, homes } = openStudentHomesOrThrow(ID, PW);
+    const set = new Set();
+    homes.forEach(h => (h.subjects||[]).forEach(s => set.add(s)));
+    const cfgRes = getConfigForSsid(student.ssid);
+    return { success:true, role:'STUDENT', student, subjects:[...set].sort(), config:(cfgRes.config||DEFAULT_CFG) };
+  }catch(e){
+    return { success:false, message:'ID 또는 비밀번호가 올바르지 않습니다.' };
+  }
+}
+
+// ================= SIGNATURE =================
+function submitCanvasSignature(studentId, pw, name, school, subject, dataUrl) {
+  try {
+    const SID = _s(studentId), PW = _s(pw), SUB = _s(subject);
+    const { homes } = openStudentHomesOrThrow(SID, PW);
+
+    const m = /^data:image\/png;base64,(.+)$/.exec(_s(dataUrl));
+    if(!m) throw new Error('서명 이미지 형식이 올바르지 않습니다.');
+
+    // 이 과목이 들어 있는 시트에 서명 기록
+    const home = homes.find(h => (h.subjects||[]).includes(SUB)) || homes[0];
+    const ssid = home.ssid;
+    const ss = openSSOrThrow(ssid);
+
+    const teachers = _getTeachersCached_();
+    const teacher = teachers.find(t => t.ssid === ssid);
+    if(!teacher) throw new Error('담당 교사를 찾을 수 없습니다.');
+
+    // 드라이브 저장
+    const rootName = '서명파일';
+    const folderName = teacher.id || 'unknown';
+    let root = DriveApp.getFoldersByName(rootName);
+    let rf = root.hasNext() ? root.next() : DriveApp.createFolder(rootName);
+    let tfIter = rf.getFoldersByName(folderName);
+    let tf = tfIter.hasNext() ? tfIter.next() : rf.createFolder(folderName);
+
+    const blob = Utilities.newBlob(Utilities.base64Decode(m[1]), 'image/png', `${SID}_${Date.now()}.png`);
+    const file = tf.createFile(blob);
+    file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+
+    let sh = ss.getSheetByName(SHEETS.SIGNATURES);
+    if(!sh) { sh = ss.insertSheet(SHEETS.SIGNATURES); sh.appendRow(['ID','이름','학교','과목','파일','URL','일시']); }
+    sh.appendRow([SID, _s(name), _s(school), SUB, file.getName(), file.getUrl(), new Date()]);
+
+    return { success:true, fileUrl:file.getUrl() };
+  } catch (e) {
+    return { success:false, message:e.message };
+  }
+}
+
+function updateTeacherSsid(teacherId, pw, newSsid) {
+  try {
+    teacherId = _s(teacherId); pw = _s(pw);
+    const rawId = _s(newSsid);
+    if (!rawId) throw new Error('ID를 입력해주세요.');
+
+    const masterId = getTeacherMasterSsidOrThrow();
+    const ss = SpreadsheetApp.openById(masterId);
+    const sheet = ss.getSheetByName('Teachers');
+    const data = sheet.getDataRange().getValues();
+
+    let foundRow = -1;
+    const headers = data[0].map(_s);
+    const idIdx = headers.indexOf('ID');
+    const pwIdx = headers.indexOf('PW');
+    const ssidIdx = headers.indexOf('SpreadsheetID');
+
+    if (idIdx < 0 || ssidIdx < 0) throw new Error('Teachers 시트 양식이 올바르지 않습니다.');
+
+    for (let i = 1; i < data.length; i++) {
+      if (_s(data[i][idIdx]) === teacherId && _s(data[i][pwIdx]) === pw) {
+        foundRow = i + 1;
+        break;
+      }
+    }
+
+    if (foundRow === -1) throw new Error('교사 정보를 찾을 수 없습니다.');
+
+    sheet.getRange(foundRow, ssidIdx + 1).setValue(rawId);
+    CacheService.getScriptCache().remove('TEACHERS_V1');
+
+    return { success: true };
+  } catch (e) {
+    return { success: false, message: e.message };
+  }
+}
+
+// ================= SETUP & TRIGGERS =================
+function keepAlive(){ try{ const url=_prop().getProperty('WEBAPP_URL'); if(url) UrlFetchApp.fetch(url+'?ping=1',{muteHttpExceptions:true}); }catch(_){} }
+
+// [선택] 응답 속도 개선용 — 에디터에서 한 번 실행하면 5분마다 서버를 깨워 둠
+function setupTriggersAndPrime() {
+  const URL = 'https://script.google.com/macros/s/AKfycbzPSpJpGlGIrsVkc9r7XGJHHGthqQZFnWjTNZ4dvgMK2PJZKyyit4K-rHZ_hUYpPpds/exec';
+  _prop().setProperty('WEBAPP_URL', URL);
+
+  const all = ScriptApp.getProjectTriggers();
+  for(const t of all) if(t.getHandlerFunction() === 'keepAlive') ScriptApp.deleteTrigger(t);
+
+  ScriptApp.newTrigger('keepAlive').timeBased().everyMinutes(5).create();
+}
