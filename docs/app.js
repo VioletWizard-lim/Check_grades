@@ -52,10 +52,24 @@ document.addEventListener('DOMContentLoaded', () => {
   initSig();
   showSection('loginSection');
 
-  // 서버 예열 (Apps Script 콜드 스타트 완화)
+  // 서버 예열 (Apps Script 콜드 스타트 완화) + 배포된 서버 코드 버전 확인
   const url = window.APP_CONFIG && window.APP_CONFIG.API_URL;
-  if (url) fetch(url + '?ping=1').catch(() => {});
+  if (url) fetch(url + '?ping=1')
+    .then(r => r.json())
+    .then(res => checkServerVersion(res && res.version))
+    .catch(() => {});
 });
+
+// 배포된 Apps Script 코드가 기대 버전과 다르면 푸터에 표시 (재배포 누락 확인용)
+function checkServerVersion(serverVer) {
+  const want = window.APP_CONFIG && window.APP_CONFIG.SERVER_VERSION;
+  if (!want || serverVer === want) return;
+  const el = document.getElementById('appVersion');
+  const note = document.createElement('span');
+  note.className = 'text-danger';
+  note.textContent = ` · 서버 업데이트 필요 (서버 ${serverVer || '구버전'})`;
+  el.appendChild(note);
+}
 
 function showSection(id) {
   const sections = ['loginSection', 'userPanel', 'studentSection', 'signatureSection', 'teacherSection'];
