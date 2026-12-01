@@ -496,7 +496,7 @@ function keepAlive(){ try{ const url=_prop().getProperty('WEBAPP_URL'); if(url) 
 
 // [선택] 응답 속도 개선용 — 에디터에서 한 번 실행하면 5분마다 서버를 깨워 둠
 function setupTriggersAndPrime() {
-  const URL = 'https://script.google.com/macros/s/AKfycbwbBCGJCXRcd_ZOJaDIz8sjbJxsVul-CX6cNTsDBcNo7rbmTSpxpfrYS3Y_9swZMdmd/exec';
+  const URL = 'https://script.google.com/macros/s/AKfycbw84D_aPD_8aK28NF5qDUGvONzl8fahiZp84LyTAobX00MACctIzFSwrPt1pMHwkrTF/exec';
   _prop().setProperty('WEBAPP_URL', URL);
 
   const all = ScriptApp.getProjectTriggers();
