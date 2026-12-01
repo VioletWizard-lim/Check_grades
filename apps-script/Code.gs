@@ -212,39 +212,42 @@ function checkSetup(){
   Logger.log('학생 인덱스 ' + stu + '명' + (stu ? '' : ' → rebuildStudentIndex 를 실행하세요.'));
 }
 
-// 모든 시트에서 한 학생을 직접 찾아 인덱스 항목을 새로 만든다 (찾으면 인덱스도 갱신)
-function _scanStudent_(studentId){
+// 지정한 시트들에서 한 학생을 직접 읽어 온다
+function _scanStudentIn_(ssids, studentId){
   const found = [];
-  for(const ssid of _allSsids_()){
+  for(const ssid of ssids){
     try{ const part = _collectFromSheet_(ssid, studentId); if(part[studentId]) found.push(part[studentId]); }catch(_){}
   }
-  if(!found.length) return null;
-  const ent = { homes: found };
-  try{ _saveStuEntry_(studentId, ent); }catch(_){}
-  return ent;
+  return found;
 }
 
-// 학생 인증. fresh=false 면 인덱스만 확인(빠름), fresh=true 면 시트를 직접 읽어 확인(비밀번호 변경 즉시 반영)
-function _studentHomes_(studentId, pw, fresh){
+// 학생 인증 — 비밀번호는 항상 시트에서 직접 확인 (시트에서 바꾸면 즉시 반영, 이전 비밀번호는 즉시 거부)
+// 인덱스는 "이 학생이 어느 시트에 있는지" 찾는 용도로만 사용
+function _studentHomes_(studentId, pw){
   const hash = _hashPw_(pw);
-  const ent = fresh ? _scanStudent_(studentId) : _loadStuEntry_(studentId);
-  const homes = (ent && Array.isArray(ent.homes)) ? ent.homes.filter(h => h.pw === hash) : [];
+  const ent = _loadStuEntry_(studentId);
+  const known = (ent && Array.isArray(ent.homes)) ? ent.homes.map(h => h.ssid) : [];
+  let found = known.length ? _scanStudentIn_(known, studentId) : [];
+  if(!found.length) found = _scanStudentIn_(_allSsids_(), studentId); // 인덱스에 없는 신규 학생
+  if(!found.length) return null;
+  try{ _saveStuEntry_(studentId, { homes: found }); }catch(_){}       // 인덱스도 최신으로
+  const homes = found.filter(h => h.pw === hash);
   if(!homes.length) return null;
   const h0 = homes[0];
   return { student:{ id:studentId, name:h0.name, school:h0.school, ssid:h0.ssid }, homes };
 }
 
-// 학생이 연결된 시트 목록 반환 — 인덱스와 맞지 않으면(신규 학생, 비밀번호 변경) 시트를 직접 확인
 function openStudentHomesOrThrow(studentId, pw){
-  const r = _studentHomes_(studentId, pw, false) || _studentHomes_(studentId, pw, true);
+  const r = _studentHomes_(studentId, pw);
   if(!r) throw new Error('ID 또는 비밀번호가 올바르지 않습니다.');
   return r;
 }
 
-// ================= AUTH LOGIC (FAST) =================
-function _getAdminUsersCached_(){
+// ================= ACCOUNT LISTS =================
+// fresh=true: 캐시를 쓰지 않고 시트를 직접 읽음 (비밀번호 확인용)
+function _getAdminUsersCached_(fresh){
   const key='ADMIN_USERS_V1'; const c=CacheService.getScriptCache();
-  const hit=c.get(key); if(hit) try{return JSON.parse(hit)}catch(_){}
+  const hit=fresh?null:c.get(key); if(hit) try{return JSON.parse(hit)}catch(_){}
   const out=[];
   try{
     const ad=openSSOrThrow(getAdminMasterSsidOrThrow()).getSheetByName('AdminUsers');
@@ -253,9 +256,9 @@ function _getAdminUsersCached_(){
   }catch(e){ Logger.log('관리자 목록 읽기 실패: ' + e.message); return out; } // 실패 결과는 캐시하지 않음
   c.put(key, JSON.stringify(out), 300); return out;
 }
-function _getTeachersCached_(){
+function _getTeachersCached_(fresh){
   const key='TEACHERS_V1'; const c=CacheService.getScriptCache();
-  const hit=c.get(key); if(hit) try{return JSON.parse(hit)}catch(_){}
+  const hit=fresh?null:c.get(key); if(hit) try{return JSON.parse(hit)}catch(_){}
   const out=[];
   try{
     const th=openSSOrThrow(getTeacherMasterSsidOrThrow()).getSheetByName('Teachers');
@@ -282,9 +285,9 @@ function getConfigForSsid(ssid){
 function saveMyConfig(teacherId, pw, newCfg){
   try{
     teacherId = _s(teacherId); pw = _s(pw); newCfg = newCfg || {};
-    const teachers = _getTeachersCached_();
+    const teachers = _getTeachersCached_(true);
     const t = teachers.find(x => x.id === teacherId && x.pw === pw);
-    const admins = _getAdminUsersCached_();
+    const admins = _getAdminUsersCached_(true);
     const a = admins.find(x => x.id === teacherId && x.pw === pw);
 
     if(!t && !a) return { success:false, message:'권한이 없습니다.' };
@@ -383,38 +386,30 @@ function searchGrades(studentId, pw, subject){
 }
 
 // ================= INITIAL LOAD =================
-function _tryAuth_(ID, PW, fresh){
-  if(fresh) CacheService.getScriptCache().removeAll(['ADMIN_USERS_V1','TEACHERS_V1']);
-
-  // 1. ADMIN check
-  const ad=_getAdminUsersCached_().find(a=>a.id===ID && a.pw===PW);
-  if(ad) return { success:true, role:'ADMIN', admin:{id:ad.id, name:ad.name}, subjects:[], config:{...DEFAULT_CFG} };
-
-  // 2. TEACHER check (비밀번호는 응답에 포함하지 않음)
-  const te=_getTeachersCached_().find(t=>t.id===ID && t.pw===PW);
-  if(te){
-    const cfgRes = te.ssid ? getConfigForSsid(te.ssid) : {config:{...DEFAULT_CFG}};
-    const { pw:_omit, ...teacher } = te;
-    return { success:true, role:'TEACHER', teacher, subjects:[], config:cfgRes.config };
-  }
-
-  // 3. STUDENT check — 과목 목록은 인덱스에서 생성
-  const r = _studentHomes_(ID, PW, fresh);
-  if(r){
-    const set = new Set();
-    r.homes.forEach(h => (h.subjects||[]).forEach(s => set.add(s)));
-    const cfgRes = getConfigForSsid(r.student.ssid);
-    return { success:true, role:'STUDENT', student:r.student, subjects:[...set].sort(), config:(cfgRes.config||DEFAULT_CFG) };
-  }
-  return null;
-}
-
+// 로그인 — 비밀번호는 매번 시트에서 직접 확인
 function fastAuthAndSubjects(id, pw){
   const ID=_s(id), PW=_s(pw);
   try{
-    // 저장된 목록으로 먼저 확인(빠름) → 안 맞으면 시트를 직접 다시 읽어 확인(시트에서 바꾼 비밀번호 즉시 반영)
-    const res = _tryAuth_(ID, PW, false) || _tryAuth_(ID, PW, true);
-    if(res) return res;
+    // 1. ADMIN check
+    const ad=_getAdminUsersCached_(true).find(a=>a.id===ID && a.pw===PW);
+    if(ad) return { success:true, role:'ADMIN', admin:{id:ad.id, name:ad.name}, subjects:[], config:{...DEFAULT_CFG} };
+
+    // 2. TEACHER check (비밀번호는 응답에 포함하지 않음)
+    const te=_getTeachersCached_(true).find(t=>t.id===ID && t.pw===PW);
+    if(te){
+      const cfgRes = te.ssid ? getConfigForSsid(te.ssid) : {config:{...DEFAULT_CFG}};
+      const { pw:_omit, ...teacher } = te;
+      return { success:true, role:'TEACHER', teacher, subjects:[], config:cfgRes.config };
+    }
+
+    // 3. STUDENT check
+    const r = _studentHomes_(ID, PW);
+    if(r){
+      const set = new Set();
+      r.homes.forEach(h => (h.subjects||[]).forEach(s => set.add(s)));
+      const cfgRes = getConfigForSsid(r.student.ssid);
+      return { success:true, role:'STUDENT', student:r.student, subjects:[...set].sort(), config:(cfgRes.config||DEFAULT_CFG) };
+    }
   }catch(_){}
   return { success:false, message:'ID 또는 비밀번호가 올바르지 않습니다.' };
 }
