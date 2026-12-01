@@ -224,6 +224,44 @@ function checkSetup(){
   Logger.log('학생 인덱스 ' + stu + '명' + (stu ? '' : ' → rebuildStudentIndex 를 실행하세요.'));
 }
 
+/**
+ * [점검용] 학생 한 명의 과목이 왜 안 보이는지 확인 — 아래 ID 를 바꾸고 에디터에서 실행
+ * 시트(교사)별로 학생정보 등록 여부, 비밀번호 일치 여부, 성적정보 과목을 로그로 보여줍니다. (비밀번호 자체는 표시하지 않음)
+ */
+function checkStudent(){
+  const STUDENT_ID = '여기에_학생ID';
+
+  const id = _s(STUDENT_ID);
+  const teachers = _getTeachersCached_(true);
+  const ent = _loadStuEntry_(id);
+  Logger.log('학생 목록(인덱스)에 저장된 시트 수: ' + (ent && ent.homes ? ent.homes.length : 0) +
+             (ent && ent.homes ? ' / 과목: ' + ent.homes.map(h => (h.subjects||[]).join(',')).join(' | ') : ''));
+  let firstPw = null;
+  for(const ssid of _allSsids_()){
+    const who = teachers.filter(t => t.ssid === ssid).map(t => t.id).join(',') || ssid;
+    try{
+      const ss = openSSOrThrow(ssid);
+      const st = ss.getSheetByName(SHEETS.STUDENTS);
+      const gs = ss.getSheetByName(SHEETS.GRADES);
+      let pwHash = null, inStudents = false;
+      if(st){
+        const sv = st.getDataRange().getValues();
+        for(let r=1;r<sv.length;r++) if(_s(sv[r][0]) === id){ inStudents = true; pwHash = _hashPw_(_s(sv[r][1])); break; }
+      }
+      const subs = new Set();
+      if(gs && gs.getLastRow()>1){
+        const v = gs.getDataRange().getValues(), idx = _gradeHeaderIndex_(v[0]);
+        if(idx.id>=0 && idx.sub>=0) for(let i=1;i<v.length;i++) if(_s(v[i][idx.id]) === id && _s(v[i][idx.sub])) subs.add(_s(v[i][idx.sub]));
+      }
+      if(!inStudents && !subs.size) continue;
+      if(inStudents && firstPw === null) firstPw = pwHash;
+      const pwNote = !inStudents ? '❌ 학생정보 탭에 이 ID 없음 (과목이 안 보이는 원인)'
+                   : (pwHash === firstPw ? '✅ 학생정보 있음, 비밀번호 동일' : '⚠️ 학생정보 있음, 비밀번호가 다른 시트와 다름 (같은 비밀번호로 맞춰야 함)');
+      Logger.log('[' + who + '] "' + ss.getName() + '" — ' + pwNote + ' / 성적정보 과목: ' + ([...subs].join(', ') || '없음'));
+    }catch(e){ Logger.log('❌ [' + who + '] 시트를 열 수 없습니다: ' + e.message); }
+  }
+}
+
 // 지정한 시트들에서 한 학생을 직접 읽어 온다
 function _scanStudentIn_(ssids, studentId){
   const found = [];
