@@ -176,7 +176,7 @@ function rebuildStudentIndex(){
 
   // 캐시 비우기
   const cache = CacheService.getScriptCache();
-  const keys = Object.keys(newProps).concat(stale, [K2.STU_INDEX_V2]);
+  const keys = Object.keys(newProps).concat(stale, [K2.STU_INDEX_V2, 'ADMIN_USERS_V1', 'TEACHERS_V1']);
   for(let i=0;i<keys.length;i+=100) cache.removeAll(keys.slice(i, i+100));
 
   Logger.log(`인덱스 완료: 학생 ${Object.keys(all).length}명 / 삭제 ${stale.length}건 / ${((Date.now()-t0)/1000).toFixed(1)}초`);
@@ -212,27 +212,33 @@ function checkSetup(){
   Logger.log('학생 인덱스 ' + stu + '명' + (stu ? '' : ' → rebuildStudentIndex 를 실행하세요.'));
 }
 
-// 학생이 연결된 시트 목록 반환
-function openStudentHomesOrThrow(studentId, pw){
-  const hash = _hashPw_(pw);
-  let ent = _loadStuEntry_(studentId);
-
-  // 폴백: 인덱스에 아예 없는 학생만 시트를 직접 스캔 (인덱스 재생성을 깜빡한 경우 대비)
-  if(!ent){
-    const found = [];
-    for(const ssid of _allSsids_()){
-      try{ const part = _collectFromSheet_(ssid, studentId); if(part[studentId]) found.push(part[studentId]); }catch(_){}
-    }
-    if(found.length){
-      ent = { homes: found };
-      try{ _saveStuEntry_(studentId, ent); }catch(_){}
-    }
+// 모든 시트에서 한 학생을 직접 찾아 인덱스 항목을 새로 만든다 (찾으면 인덱스도 갱신)
+function _scanStudent_(studentId){
+  const found = [];
+  for(const ssid of _allSsids_()){
+    try{ const part = _collectFromSheet_(ssid, studentId); if(part[studentId]) found.push(part[studentId]); }catch(_){}
   }
+  if(!found.length) return null;
+  const ent = { homes: found };
+  try{ _saveStuEntry_(studentId, ent); }catch(_){}
+  return ent;
+}
 
+// 학생 인증. fresh=false 면 인덱스만 확인(빠름), fresh=true 면 시트를 직접 읽어 확인(비밀번호 변경 즉시 반영)
+function _studentHomes_(studentId, pw, fresh){
+  const hash = _hashPw_(pw);
+  const ent = fresh ? _scanStudent_(studentId) : _loadStuEntry_(studentId);
   const homes = (ent && Array.isArray(ent.homes)) ? ent.homes.filter(h => h.pw === hash) : [];
-  if(!homes.length) throw new Error('ID 또는 비밀번호가 올바르지 않습니다.');
+  if(!homes.length) return null;
   const h0 = homes[0];
   return { student:{ id:studentId, name:h0.name, school:h0.school, ssid:h0.ssid }, homes };
+}
+
+// 학생이 연결된 시트 목록 반환 — 인덱스와 맞지 않으면(신규 학생, 비밀번호 변경) 시트를 직접 확인
+function openStudentHomesOrThrow(studentId, pw){
+  const r = _studentHomes_(studentId, pw, false) || _studentHomes_(studentId, pw, true);
+  if(!r) throw new Error('ID 또는 비밀번호가 올바르지 않습니다.');
+  return r;
 }
 
 // ================= AUTH LOGIC (FAST) =================
@@ -377,33 +383,40 @@ function searchGrades(studentId, pw, subject){
 }
 
 // ================= INITIAL LOAD =================
-function fastAuthAndSubjects(id, pw){
-  const ID=_s(id), PW=_s(pw);
+function _tryAuth_(ID, PW, fresh){
+  if(fresh) CacheService.getScriptCache().removeAll(['ADMIN_USERS_V1','TEACHERS_V1']);
 
   // 1. ADMIN check
-  const admins=_getAdminUsersCached_();
-  const ad=admins.find(a=>a.id===ID && a.pw===PW);
+  const ad=_getAdminUsersCached_().find(a=>a.id===ID && a.pw===PW);
   if(ad) return { success:true, role:'ADMIN', admin:{id:ad.id, name:ad.name}, subjects:[], config:{...DEFAULT_CFG} };
 
   // 2. TEACHER check (비밀번호는 응답에 포함하지 않음)
-  const teachers=_getTeachersCached_();
-  const te=teachers.find(t=>t.id===ID && t.pw===PW);
+  const te=_getTeachersCached_().find(t=>t.id===ID && t.pw===PW);
   if(te){
     const cfgRes = te.ssid ? getConfigForSsid(te.ssid) : {config:{...DEFAULT_CFG}};
     const { pw:_omit, ...teacher } = te;
     return { success:true, role:'TEACHER', teacher, subjects:[], config:cfgRes.config };
   }
 
-  // 3. STUDENT check — 인덱스만으로 과목 목록 생성 (시트를 열지 않음)
-  try{
-    const { student, homes } = openStudentHomesOrThrow(ID, PW);
+  // 3. STUDENT check — 과목 목록은 인덱스에서 생성
+  const r = _studentHomes_(ID, PW, fresh);
+  if(r){
     const set = new Set();
-    homes.forEach(h => (h.subjects||[]).forEach(s => set.add(s)));
-    const cfgRes = getConfigForSsid(student.ssid);
-    return { success:true, role:'STUDENT', student, subjects:[...set].sort(), config:(cfgRes.config||DEFAULT_CFG) };
-  }catch(e){
-    return { success:false, message:'ID 또는 비밀번호가 올바르지 않습니다.' };
+    r.homes.forEach(h => (h.subjects||[]).forEach(s => set.add(s)));
+    const cfgRes = getConfigForSsid(r.student.ssid);
+    return { success:true, role:'STUDENT', student:r.student, subjects:[...set].sort(), config:(cfgRes.config||DEFAULT_CFG) };
   }
+  return null;
+}
+
+function fastAuthAndSubjects(id, pw){
+  const ID=_s(id), PW=_s(pw);
+  try{
+    // 저장된 목록으로 먼저 확인(빠름) → 안 맞으면 시트를 직접 다시 읽어 확인(시트에서 바꾼 비밀번호 즉시 반영)
+    const res = _tryAuth_(ID, PW, false) || _tryAuth_(ID, PW, true);
+    if(res) return res;
+  }catch(_){}
+  return { success:false, message:'ID 또는 비밀번호가 올바르지 않습니다.' };
 }
 
 // ================= SIGNATURE =================
@@ -495,4 +508,16 @@ function setupTriggersAndPrime() {
   for(const t of all) if(t.getHandlerFunction() === 'keepAlive') ScriptApp.deleteTrigger(t);
 
   ScriptApp.newTrigger('keepAlive').timeBased().everyMinutes(5).create();
+}
+
+// [선택] 시트 변경 자동 반영 — 에디터에서 한 번 실행하면 10분마다 rebuildStudentIndex 가 자동 실행됨
+// (학생 ID·비밀번호·이름·과목, 관리자·교사 계정 변경이 최대 10분 안에 반영)
+function setupAutoRebuild() {
+  for(const t of ScriptApp.getProjectTriggers()) if(t.getHandlerFunction() === 'rebuildStudentIndex') ScriptApp.deleteTrigger(t);
+  ScriptApp.newTrigger('rebuildStudentIndex').timeBased().everyMinutes(10).create();
+  rebuildStudentIndex();
+}
+// 자동 반영 끄기
+function removeAutoRebuild() {
+  for(const t of ScriptApp.getProjectTriggers()) if(t.getHandlerFunction() === 'rebuildStudentIndex') ScriptApp.deleteTrigger(t);
 }
