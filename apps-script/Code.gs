@@ -9,7 +9,7 @@
 // ================= CONSTANTS & CONFIG =================
 // 서버 코드 버전 — 이 파일을 바꿀 때마다 올리고, docs/config.js 의 SERVER_VERSION 과 맞춘다
 // 배포 확인: 웹 앱 주소 뒤에 ?ping=1 을 붙여 열면 이 값이 보임
-const SERVER_VERSION = 'v3.2';
+const SERVER_VERSION = 'v3.3';
 const SHEETS = { STUDENTS:'학생정보', GRADES:'성적정보', SIGNATURES:'서명기록' };
 const K = {
   ADMIN_MASTER_SSID_KEY:   'ADMIN_MASTER_SPREADSHEET_ID',
@@ -70,8 +70,11 @@ function doPost(e){
 }
 
 // ================= SPREADSHEET HELPERS =================
+// 한 번의 요청 안에서 같은 스프레드시트는 한 번만 연다 (열기가 가장 느린 작업)
+const _SS_MEMO_ = {};
 function openSSOrThrow(ssid){
-  return SpreadsheetApp.openById(_s(ssid));
+  const id = _s(ssid);
+  return _SS_MEMO_[id] || (_SS_MEMO_[id] = SpreadsheetApp.openById(id));
 }
 function getAdminMasterSsidOrThrow(){
   const id = _s(_prop().getProperty(K.ADMIN_MASTER_SSID_KEY));
@@ -274,24 +277,51 @@ function _scanStudentIn_(ssids, studentId){
   return found;
 }
 
+// 한 시트의 학생정보 탭에서 학생 한 명만 읽음 (성적정보 탭은 읽지 않음)
+function _readStudentRow_(ssid, studentId){
+  const st = openSSOrThrow(ssid).getSheetByName(SHEETS.STUDENTS);
+  if(!st) return null;
+  const sv = st.getDataRange().getValues();
+  for(let r=1;r<sv.length;r++){
+    if(_s(sv[r][0]) === studentId) return { pw:_hashPw_(_s(sv[r][1])), name:_s(sv[r][2]), school:_s(sv[r][3]) };
+  }
+  return null;
+}
+
 // 학생 인증 — 비밀번호는 항상 시트에서 직접 확인 (시트에서 바꾸면 즉시 반영, 이전 비밀번호는 즉시 거부)
-// 인덱스는 "이 학생이 어느 시트에 있는지" 찾는 용도로만 사용
-function _studentHomes_(studentId, pw){
+// 인덱스는 "이 학생이 어느 시트에 있는지"와 과목 목록에만 사용
+// onlySsids 를 주면 그 시트들만 확인 (성적 조회 시 해당 과목 시트만)
+function _studentHomes_(studentId, pw, onlySsids){
   const hash = _hashPw_(pw);
   const ent = _loadStuEntry_(studentId);
-  const known = (ent && Array.isArray(ent.homes)) ? ent.homes.map(h => h.ssid) : [];
-  let found = known.length ? _scanStudentIn_(known, studentId) : [];
-  if(!found.length) found = _scanStudentIn_(_allSsids_(), studentId); // 인덱스에 없는 신규 학생
-  if(!found.length) return null;
-  try{ _saveStuEntry_(studentId, { homes: found }); }catch(_){}       // 인덱스도 최신으로
-  const homes = found.filter(h => h.pw === hash);
+  const known = (ent && Array.isArray(ent.homes)) ? ent.homes : [];
+  const list = onlySsids ? known.filter(h => onlySsids.includes(h.ssid)) : known;
+
+  let checked = [];
+  for(const h of list){
+    try{ const row = _readStudentRow_(h.ssid, studentId); if(row) checked.push({ ...h, ...row }); }catch(_){}
+  }
+  if(!checked.length){
+    // 인덱스에 없는 신규 학생이거나 기존 시트에서 빠진 경우 → 전체 시트 검색 (과목도 새로 수집)
+    checked = _scanStudentIn_(_allSsids_(), studentId);
+    if(!checked.length) return null;
+    try{ _saveStuEntry_(studentId, { homes: checked }); }catch(_){}
+  }
+  const homes = checked.filter(h => h.pw === hash);
   if(!homes.length) return null;
   const h0 = homes[0];
   return { student:{ id:studentId, name:h0.name, school:h0.school, ssid:h0.ssid }, homes };
 }
 
-function openStudentHomesOrThrow(studentId, pw){
-  const r = _studentHomes_(studentId, pw);
+// 이 과목이 들어 있는 시트 목록 (인덱스 기준, 없으면 null)
+function _subjectSsids_(studentId, subject){
+  const ent = _loadStuEntry_(studentId);
+  const list = (ent && Array.isArray(ent.homes)) ? ent.homes.filter(h => (h.subjects||[]).includes(subject)).map(h => h.ssid) : [];
+  return list.length ? list : null;
+}
+
+function openStudentHomesOrThrow(studentId, pw, onlySsids){
+  const r = _studentHomes_(studentId, pw, onlySsids);
   if(!r) throw new Error('ID 또는 비밀번호가 올바르지 않습니다.');
   return r;
 }
@@ -435,7 +465,7 @@ function _readGradeRows_(ss, studentId, subject, config){
 function searchGrades(studentId, pw, subject){
   try{
     const SID = _s(studentId), PW = _s(pw), SUB = _s(subject);
-    const { homes } = openStudentHomesOrThrow(SID, PW);
+    const { homes } = openStudentHomesOrThrow(SID, PW, _subjectSsids_(SID, SUB));
 
     // 이 과목이 들어 있는 시트만 연다
     const targets = homes.filter(h => (h.subjects||[]).includes(SUB));
@@ -460,7 +490,19 @@ function searchGrades(studentId, pw, subject){
 // 로그인 — 비밀번호는 매번 시트에서 직접 확인
 function fastAuthAndSubjects(id, pw){
   const ID=_s(id), PW=_s(pw);
+  const asStudent = () => {
+    const r = _studentHomes_(ID, PW);
+    if(!r) return null;
+    const set = new Set();
+    r.homes.forEach(h => (h.subjects||[]).forEach(s => set.add(s)));
+    const cfgRes = getConfigForSsid(r.student.ssid);
+    return { success:true, role:'STUDENT', student:r.student, subjects:[...set].sort(), config:(cfgRes.config||DEFAULT_CFG) };
+  };
   try{
+    // 학생 목록에 있는 ID 면 학생부터 확인 → 학생 로그인 시 관리자·교사 시트를 열지 않음
+    const isKnownStudent = !!_loadStuEntry_(ID);
+    if(isKnownStudent){ const st = asStudent(); if(st) return st; }
+
     // 1. ADMIN check
     const ad=_getAdminUsersCached_(true).find(a=>a.id===ID && a.pw===PW);
     if(ad) return { success:true, role:'ADMIN', admin:{id:ad.id, name:ad.name}, subjects:[], config:{...DEFAULT_CFG} };
@@ -473,14 +515,8 @@ function fastAuthAndSubjects(id, pw){
       return { success:true, role:'TEACHER', teacher, subjects:[], config:cfgRes.config };
     }
 
-    // 3. STUDENT check
-    const r = _studentHomes_(ID, PW);
-    if(r){
-      const set = new Set();
-      r.homes.forEach(h => (h.subjects||[]).forEach(s => set.add(s)));
-      const cfgRes = getConfigForSsid(r.student.ssid);
-      return { success:true, role:'STUDENT', student:r.student, subjects:[...set].sort(), config:(cfgRes.config||DEFAULT_CFG) };
-    }
+    // 3. 학생 목록에 없는 신규 학생
+    if(!isKnownStudent){ const st = asStudent(); if(st) return st; }
   }catch(_){}
   return { success:false, message:'ID 또는 비밀번호가 올바르지 않습니다.' };
 }
@@ -489,7 +525,7 @@ function fastAuthAndSubjects(id, pw){
 function submitCanvasSignature(studentId, pw, name, school, subject, dataUrl) {
   try {
     const SID = _s(studentId), PW = _s(pw), SUB = _s(subject);
-    const { homes } = openStudentHomesOrThrow(SID, PW);
+    const { homes } = openStudentHomesOrThrow(SID, PW, _subjectSsids_(SID, SUB));
 
     const m = /^data:image\/png;base64,(.+)$/.exec(_s(dataUrl));
     if(!m) throw new Error('서명 이미지 형식이 올바르지 않습니다.');

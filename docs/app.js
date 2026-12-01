@@ -86,11 +86,15 @@ function showAlert(msg, type = 'info') {
   setTimeout(() => { if (container.innerHTML.includes(safe)) container.innerHTML = ''; }, 3000);
 }
 
-// 요청 중 버튼 중복 클릭 방지
-async function withBusy(btnId, fn) {
+// 요청 중 버튼 중복 클릭 방지 + 진행 중 표시
+async function withBusy(btnId, fn, label = '처리 중…') {
   const btn = document.getElementById(btnId);
-  if (btn) btn.disabled = true;
-  try { return await fn(); } finally { if (btn) btn.disabled = false; }
+  const orig = btn ? btn.innerHTML : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.innerHTML = `<span class="spinner-border spinner-border-sm me-1" role="status" aria-hidden="true"></span>${esc(label)}`;
+  }
+  try { return await fn(); } finally { if (btn) { btn.disabled = false; btn.innerHTML = orig; } }
 }
 
 // ================= 로그인 / 로그아웃 =================
@@ -131,7 +135,7 @@ async function handleLogin(e) {
       }
       showAlert('로그인 성공!', 'success');
     } catch (err) { showAlert(err.message, 'danger'); }
-  });
+  }, '로그인 중…');
 }
 
 function handleLogout() {
@@ -159,7 +163,7 @@ async function handleSearch() {
         setTimeout(resizeCanvas, 100);
       }
     } catch (err) { showAlert(err.message, 'danger'); }
-  });
+  }, '조회 중…');
 }
 
 function renderTable(rows, baseCfg) {
@@ -217,7 +221,7 @@ async function handleUpdateSsid() {
         setTimeout(handleLogout, 2000);
       } else showAlert(res.message, 'danger');
     } catch (e) { showAlert(e.message, 'danger'); }
-  });
+  }, '저장 중…');
 }
 
 async function handleSaveCfg() {
@@ -235,7 +239,7 @@ async function handleSaveCfg() {
       if (res.success) { showAlert('저장되었습니다.', 'success'); window.__cfg__ = res.config; }
       else showAlert(res.message, 'danger');
     } catch (e) { showAlert(e.message, 'danger'); }
-  });
+  }, '저장 중…');
 }
 
 // ================= 서명 및 Undo 로직 =================
@@ -340,5 +344,5 @@ async function uploadSig() {
       } else showAlert(res.message, 'danger');
     } catch (e) { showAlert(e.message, 'danger'); }
     finally { setTimeout(() => { progress.style.display = 'none'; bar.style.width = '0%'; }, 1000); }
-  });
+  }, '제출 중…');
 }
