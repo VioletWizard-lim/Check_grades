@@ -16,7 +16,7 @@ GitHub Pages (docs/)  ──fetch(POST)──▶  Apps Script 웹 앱 (doPost)  
 | `docs/index.html` | 화면 (기존 `index.html`) |
 | `docs/style.css` | 스타일 (기존 `stylesheet.html`) |
 | `docs/app.js` | 화면 동작 (기존 `script.html`, `google.script.run` → `fetch` 로 변경) |
-| `docs/config.js` | Apps Script 웹 앱 주소 설정 |
+| `docs/config.js` | Apps Script 웹 앱 주소, 화면 하단 버전(`VERSION`) 설정 |
 | `apps-script/Code.gs` | Apps Script 서버 코드 (화면 제공 대신 JSON API 로 변경) |
 
 ## 배포 방법

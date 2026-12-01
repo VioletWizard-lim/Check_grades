@@ -46,6 +46,9 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('btnLogout').addEventListener('click', handleLogout);
   document.getElementById('btnUpdateSsid').addEventListener('click', handleUpdateSsid);
 
+  const ver = window.APP_CONFIG && window.APP_CONFIG.VERSION;
+  if (ver) document.getElementById('appVersion').textContent = `버전 ${ver}`;
+
   initSig();
   showSection('loginSection');
 
