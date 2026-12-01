@@ -182,6 +182,36 @@ function rebuildStudentIndex(){
   Logger.log(`인덱스 완료: 학생 ${Object.keys(all).length}명 / 삭제 ${stale.length}건 / ${((Date.now()-t0)/1000).toFixed(1)}초`);
 }
 
+/**
+ * [점검용] 에디터에서 직접 실행 → 실행 로그에서 결과 확인
+ * 로그인이 안 될 때 스크립트 속성 / 시트 / 탭 이름 / 계정 수를 확인합니다. (캐시도 비웁니다)
+ */
+function checkSetup(){
+  const p = _prop();
+  const checks = [
+    [K.ADMIN_MASTER_SSID_KEY,   'AdminUsers'],
+    [K.TEACHER_MASTER_SSID_KEY, 'Teachers'],
+  ];
+  for(const [key, tab] of checks){
+    const id = _s(p.getProperty(key));
+    if(!id){ Logger.log('❌ 스크립트 속성 ' + key + ' 이(가) 없습니다. [프로젝트 설정 → 스크립트 속성]에 추가하세요.'); continue; }
+    try{
+      const ss = SpreadsheetApp.openById(id);
+      const tabs = ss.getSheets().map(s => s.getName());
+      Logger.log('✅ ' + key + ' → "' + ss.getName() + '" / 탭: ' + tabs.join(', '));
+      if(!tabs.includes(tab)) Logger.log('❌ "' + tab + '" 탭이 없습니다. 탭 이름을 정확히 "' + tab + '" 로 바꾸세요.');
+    }catch(e){
+      Logger.log('❌ ' + key + ' 시트를 열 수 없습니다 (ID 오타 또는 이 계정에 권한 없음): ' + e.message);
+    }
+  }
+  CacheService.getScriptCache().removeAll(['ADMIN_USERS_V1','TEACHERS_V1']);
+  const admins = _getAdminUsersCached_(), teachers = _getTeachersCached_();
+  Logger.log('관리자 ' + admins.length + '명: ' + admins.map(a => a.id).join(', '));
+  Logger.log('교사 ' + teachers.length + '명: ' + teachers.map(t => t.id).join(', '));
+  const stu = p.getKeys().filter(k => k.startsWith(STU_KEY_PREFIX)).length;
+  Logger.log('학생 인덱스 ' + stu + '명' + (stu ? '' : ' → rebuildStudentIndex 를 실행하세요.'));
+}
+
 // 학생이 연결된 시트 목록 반환
 function openStudentHomesOrThrow(studentId, pw){
   const hash = _hashPw_(pw);
@@ -212,8 +242,9 @@ function _getAdminUsersCached_(){
   const out=[];
   try{
     const ad=openSSOrThrow(getAdminMasterSsidOrThrow()).getSheetByName('AdminUsers');
-    if(ad){ const v=ad.getDataRange().getValues(); for(let i=1;i<v.length;i++) if(v[i][0]) out.push({id:_s(v[i][0]), pw:_s(v[i][1]), name:_s(v[i][2])}); }
-  }catch(_){}
+    if(!ad) throw new Error("관리자 시트에 'AdminUsers' 탭이 없습니다.");
+    const v=ad.getDataRange().getValues(); for(let i=1;i<v.length;i++) if(v[i][0]) out.push({id:_s(v[i][0]), pw:_s(v[i][1]), name:_s(v[i][2])});
+  }catch(e){ Logger.log('관리자 목록 읽기 실패: ' + e.message); return out; } // 실패 결과는 캐시하지 않음
   c.put(key, JSON.stringify(out), 300); return out;
 }
 function _getTeachersCached_(){
@@ -225,8 +256,8 @@ function _getTeachersCached_(){
     if(th){
       const v=th.getDataRange().getValues();
       for(let i=1;i<v.length;i++) if(v[i][0]) out.push({id:_s(v[i][0]), pw:_s(v[i][1]), name:_s(v[i][2]), school:_s(v[i][3]), ssid:_s(v[i][4])});
-    }
-  }catch(_){}
+    } else throw new Error("교사 시트에 'Teachers' 탭이 없습니다.");
+  }catch(e){ Logger.log('교사 목록 읽기 실패: ' + e.message); return out; } // 실패 결과는 캐시하지 않음
   c.put(key, JSON.stringify(out), 300); return out;
 }
 
