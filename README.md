@@ -49,7 +49,7 @@ GitHub Pages (docs/)  ──fetch(POST)──▶  Apps Script 웹 앱 (doPost)  
   Apps Script 에디터에서 **`rebuildStudentIndex`** 를 한 번 실행합니다. (기존과 동일)
 - 위 작업을 자동으로 하려면 에디터에서 **`setupAutoRebuild`** 를 한 번 실행하세요. 10분마다 자동으로 반영됩니다. (끄기: `removeAutoRebuild`)
 - 성적 점수는 조회할 때마다 시트를 직접 읽으므로 바로 반영됩니다.
-- 시트에서 바꾼 비밀번호(학생·교사·관리자)는 바로 새 비밀번호로 로그인됩니다.
+- 비밀번호(학생·교사·관리자)는 로그인할 때마다 시트에서 직접 확인하므로, 시트에서 바꾸면 즉시 새 비밀번호만 통합니다.
 - 로그인이 안 되면 에디터에서 **`checkSetup`** 을 실행해 실행 로그를 확인하세요.
 - 첫 접속이 느리면 에디터에서 **`setupTriggersAndPrime`** 을 한 번 실행해 5분마다 서버를 깨워 둘 수 있습니다.
 
